@@ -3,6 +3,7 @@
 <!-- links:start -->
 [![Support me on Ko-fi](https://malura.de/assets/badge/kofi.svg)](https://malura.de/go/kofi?ref=wxl-maxzoom)
 [![Check out my page](https://malura.de/assets/badge/malura.svg)](https://malura.de/go/site?ref=wxl-maxzoom)
+[![Join the Discord](https://malura.de/assets/badge/discord.svg)](https://malura.de/go/discord?ref=wxl-maxzoom)
 <!-- links:end -->
 
 **Unlock the World of Warcraft 3.3.5a (build 12340) camera — zoom-out, view distance, and fog — far past the stock limits, adjustable live.**
@@ -64,6 +65,8 @@ find **Max Zoom**, and hit install.
 `Extensions/wxl-maxzoom/wxl-maxzoom.dll`. You need a client already set up with the
 [WarcraftXL](https://github.com/WarcraftXL/wxl-core) framework (`WarcraftXL.dll` + a patched
 `Wow.exe`).
+
+Bugs, questions, ideas: come to the [Discord](https://malura.de/go/discord?ref=wxl-maxzoom).
 
 ## Use
 
