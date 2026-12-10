@@ -29,8 +29,20 @@
 //    with Ghidra against build 12340 -- it is why factor 6 and factor 30 looked identical, both
 //    clamped to the same wall). This module lifts that ceiling in process memory (VirtualProtect ->
 //    write -> restore), so the multiplier above actually controls the distance: factor 30 -> ~450
-//    yards. The patch is guarded to only fire when the stock value (50.0) is present, touches one
-//    4-byte float, and is not persisted to disk -- a restart of the client fully reverts it.
+//    yards. The patch is guarded to only fire when the stock value (50.0) or this module's own last
+//    write is present, touches one 4-byte float, and is not persisted to disk -- a restart of the
+//    client fully reverts it.
+//
+//    The ceiling is lifted to factor x 50 and no further, because the client also uses that float as a
+//    distance in its own right. The vehicle camera opens at it while `cameraSavedVehicleDistance` is
+//    unset (-1, the default) and takes it as the vehicle zoom limit (0x00600590, 0x006000E0), and
+//    `cameraDistanceMax` itself is validated against it (0x005FD680). With "no ceiling" (100000) there,
+//    mounting a vehicle whose seat allows zooming sent the camera 100,000 yards out. The client saved
+//    that as `cameraSavedVehicleDistance`, so every later vehicle did the same, and the terrain walk
+//    behind the camera's collision ray, which stores one point per ~4-yard cell in an array of 1,024
+//    with no bound check, wrote far past it: the client crashed a moment later, wherever the overwritten
+//    memory was next used. 50 is the most `cameraDistanceMax` can be on a stock client, so no on-foot
+//    distance is lost; the slider's top gives a 1,500-yard ceiling, about 510 points at worst.
 //
 // 3. View distance. The `farclip` CVar sets the render far plane. Stock it clamps to ~791 yards;
 //    setting `farClipOverride` = 1 raises that to the engine's own high cap of ~1583 (both caps are
@@ -78,7 +90,22 @@ namespace wxl_maxzoom
     // build 12340; guarded below so the patch only fires against exactly this client.
     constexpr uintptr_t kCamClampAddr = 0x00A1E2FC;
     constexpr float     kStockClamp   = 50.0f;      // the value the stock client ships
-    constexpr float     kLiftedClamp  = 100000.0f;  // effectively "no ceiling"; the factor now decides
+    // Lifted to factor x kCeilingBase, never to "no ceiling": the client also uses this float as a distance
+    // (HOW IT WORKS, 2). 50 is the stock maximum of cameraDistanceMax, the base the factor multiplies.
+    constexpr float     kCeilingBase  = 50.0f;
+    float               g_cameraCeiling = kStockClamp;  // what LiftCameraClamp last wrote there
+    bool                g_ceilingOurs   = false;        // ... and whether the float held a value it knows
+
+    /// The ceiling a factor needs: factor x 50, at least the client's own 50, at most the slider's top.
+    constexpr float CeilingFor(float factor)
+    {
+        const float top  = kSliderMax * kCeilingBase;
+        const float want = factor * kCeilingBase;
+        if (!(want >= kStockClamp)) return kStockClamp; // also a factor that is not a number
+        return want > top ? top : want;
+    }
+    static_assert(CeilingFor(kSliderMin) == kStockClamp && CeilingFor(kSliderMax) == 1500.0f,
+                  "the ceiling runs from the client's own 50 to 1,500 yards");
 
     // View distance (farclip). Defaults: stock max ~791, or ~1583 with farClipOverride=1. We lift the
     // high-cap float (Ghidra: 0x00A3E710, stock ~1583.33) so the slider can drive it much further.
@@ -98,18 +125,24 @@ namespace wxl_maxzoom
     constexpr uintptr_t kFogFar    = 0x00D38B94; // f32 fog end distance
     using FogUpdateFn = void(__cdecl*)();
 
-    /// Raise the engine's hard camera-distance ceiling in process memory. Idempotent and guarded:
-    /// it writes only when the address currently holds the known stock value (or our lifted one), so
-    /// a wrong image is left untouched. Returns true if the ceiling is now lifted.
-    static bool LiftCameraClamp()
+    /// Raise the engine's hard camera-distance ceiling in process memory to what this factor needs.
+    /// Idempotent and guarded: it writes only when the address currently holds the known stock value
+    /// (or what this function last wrote), so a wrong image is left untouched. Returns true if the
+    /// ceiling is now lifted.
+    static bool LiftCameraClamp(float factor = kDefaultFactor)
     {
+        const float want = CeilingFor(factor);
         float* p = reinterpret_cast<float*>(kCamClampAddr);
         DWORD old = 0;
         if (!VirtualProtect(p, sizeof(float), PAGE_READWRITE, &old))
             return false;
-        const bool known = (*p == kStockClamp || *p == kLiftedClamp);
+        const bool known = (*p == kStockClamp || *p == g_cameraCeiling);
         if (known)
-            *p = kLiftedClamp;
+        {
+            *p = want;
+            g_cameraCeiling = want;
+        }
+        g_ceilingOurs = known;
         DWORD tmp = 0;
         VirtualProtect(p, sizeof(float), old, &tmp);
         return known;
@@ -160,6 +193,20 @@ namespace wxl_maxzoom
             execute(source, "wxl-maxzoom", nullptr); // no taint source: the client's own code, not an addon's
     }
 
+    // The client loads cameraSavedDistance and cameraSavedVehicleDistance as they were saved (neither CVar has a
+    // validator) and opens a vehicle's camera at the second one as it stands. A value above the ceiling, such as
+    // the 99937 that a 100000 ceiling left behind, comes down to it. An unset vehicle distance (-1: "open at the
+    // ceiling") becomes the client's own 50, so a first vehicle opens where a stock client's would. Formatted
+    // with the ceiling, then the 50. Like the guard below it runs once a second and does nothing on the login and
+    // character screens; it writes only while a value is out of range.
+    static const char kSavedLua[] =
+        "if not UIParent then return end "
+        "local m=%.2f "
+        "local d=tonumber(GetCVar('cameraSavedDistance')) "
+        "if d and d>m then pcall(SetCVar,'cameraSavedDistance',m) end "
+        "local v=tonumber(GetCVar('cameraSavedVehicleDistance')) "
+        "if v and (v>m or v<0) then pcall(SetCVar,'cameraSavedVehicleDistance',v<0 and %.2f or m) end";
+
     // Blizzard's camera panel (FrameXML InterfaceOptionsPanels) ties its "Max Camera Distance" slider, range 1-2, to
     // cameraDistanceMaxFactor and writes every change of the slider straight to the CVar. It sets that range and
     // refreshes on the first PLAYER_ENTERING_WORLD after a login or /reload, and whenever Interface Options opens: the
@@ -203,7 +250,7 @@ namespace wxl_maxzoom
         /// CameraZoomOut clamps to the max, so the margin just guarantees we hit it.
         void ApplyZoom(bool pullOut = true)
         {
-            LiftCameraClamp();
+            LiftCameraClamp(factor_);
             char lua[256];
             const int used = std::snprintf(lua, sizeof(lua),
                           "SetCVar(\"cameraDistanceMoveSpeed\", \"50\");"
@@ -213,7 +260,20 @@ namespace wxl_maxzoom
             if (pullOut && used > 0 && used < static_cast<int>(sizeof(lua)))
                 std::snprintf(lua + used, sizeof(lua) - used, ";CameraZoomOut(%.0f)", factor_ * 15.0f + 10.0f);
             RunLua(lua);
+            EnsureSavedDistances();
             EnsureGuard();
+        }
+
+        /// Saved camera distances within the ceiling, and an unset vehicle distance at the client's own 50.
+        /// Only while the ceiling is this module's: on an image it does not know, the CVars are left alone.
+        void EnsureSavedDistances()
+        {
+            if (!g_ceilingOurs)
+                return;
+            char saved[512];
+            const int used = std::snprintf(saved, sizeof(saved), kSavedLua, g_cameraCeiling, kStockClamp);
+            if (used > 0 && used < static_cast<int>(sizeof(saved)))
+                RunLua(saved);
         }
 
         /// The guard chunk: a no-op while the guard is up and holds this factor; otherwise it sets both up.
@@ -254,6 +314,7 @@ namespace wxl_maxzoom
             if (sinceGuardCheck_ < kGuardCheckSeconds)
                 return;
             sinceGuardCheck_ = 0.0f;
+            EnsureSavedDistances();
             EnsureGuard();
         }
 
